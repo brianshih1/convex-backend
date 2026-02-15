@@ -22,7 +22,10 @@ use crate::{
     aggregation::TokenMatchAggregator,
     levenshtein_dfa::build_fuzzy_dfa,
     memory_index::{
-        art::ART,
+        art::{
+            LevenshteinDFA,
+            ART,
+        },
         small_slice::SmallSlice,
     },
     scoring::term_from_str,
@@ -127,7 +130,7 @@ impl TermTable {
     ) -> impl Iterator<Item = (TermId, EditDistance, Term)> + use<'_> {
         assert!(max_distance <= 2);
         let term = term.as_str().expect("Term must be string for get_fuzzy");
-        let dfa = build_fuzzy_dfa(term, max_distance, prefix);
+        let dfa = LevenshteinDFA(build_fuzzy_dfa(term, max_distance, prefix));
 
         self.index
             .intersect(dfa, Some(&TERM_STRING_METADATA_BITS))
