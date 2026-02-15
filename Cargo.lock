@@ -8332,6 +8332,7 @@ dependencies = [
  "proptest-derive",
  "rand 0.9.0",
  "ref-cast",
+ "regex-automata 0.4.13",
  "runtime",
  "segment",
  "serde",

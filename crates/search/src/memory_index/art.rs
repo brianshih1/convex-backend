@@ -20,6 +20,111 @@ use levenshtein_automata::{
 
 use crate::EditDistance;
 
+/// Trait abstracting over DFA implementations (Levenshtein, regex, etc.)
+/// so that [`ART::intersect`] can be generic over the query automaton.
+pub trait AutomatonDFA {
+    /// An opaque state identifier for this automaton.
+    type State: Copy;
+
+    /// The initial/start state of the automaton.
+    fn initial_state(&self) -> Self::State;
+
+    /// Transition from `state` to the next state given an input `byte`.
+    fn transition(&self, state: Self::State, byte: u8) -> Self::State;
+
+    /// Returns true if this state is a "sink" (dead) state from which
+    /// no match can ever be reached.
+    fn is_sink(&self, state: Self::State) -> bool;
+
+    /// Called when we reach the end of a key in the trie. Returns
+    /// `Some(distance)` if the current state represents an accepting/match
+    /// state, where `distance` is the edit distance (0 for exact/regex
+    /// matches).
+    ///
+    /// Implementations may apply an end-of-input transition before checking
+    /// (e.g. regex-automata requires an EOI transition).
+    fn accepting_distance(&self, state: Self::State) -> Option<EditDistance>;
+}
+
+/// Wrapper that implements [`AutomatonDFA`] for [`levenshtein_automata::DFA`].
+pub struct LevenshteinDFA(pub DFA);
+
+impl AutomatonDFA for LevenshteinDFA {
+    type State = u32;
+
+    fn initial_state(&self) -> u32 {
+        self.0.initial_state()
+    }
+
+    fn transition(&self, state: u32, byte: u8) -> u32 {
+        self.0.transition(state, byte)
+    }
+
+    fn is_sink(&self, state: u32) -> bool {
+        state == SINK_STATE
+    }
+
+    fn accepting_distance(&self, state: u32) -> Option<EditDistance> {
+        match self.0.distance(state) {
+            Distance::Exact(dist) => Some(dist),
+            Distance::AtLeast(_) => None,
+        }
+    }
+}
+
+/// Wrapper that implements [`AutomatonDFA`] for a `regex-automata` dense DFA,
+/// allowing regex-based intersection with the ART.
+pub struct RegexDFA(pub regex_automata::dfa::dense::DFA<Vec<u32>>);
+
+impl RegexDFA {
+    /// Build a `RegexDFA` from a regex pattern string.
+    /// The DFA is anchored so it matches the entire key, not a substring.
+    pub fn new(pattern: &str) -> Result<Self, regex_automata::dfa::dense::BuildError> {
+        use regex_automata::dfa::dense;
+
+        let dfa = dense::DFA::builder()
+            .configure(dense::DFA::config().start_kind(regex_automata::dfa::StartKind::Anchored))
+            .build(pattern)?;
+        Ok(Self(dfa))
+    }
+}
+
+impl AutomatonDFA for RegexDFA {
+    type State = regex_automata::util::primitives::StateID;
+
+    fn initial_state(&self) -> Self::State {
+        use regex_automata::{
+            dfa::Automaton,
+            Anchored,
+        };
+
+        self.0
+            .universal_start_state(Anchored::Yes)
+            .expect("DFA should have a universal anchored start state")
+    }
+
+    fn transition(&self, state: Self::State, byte: u8) -> Self::State {
+        use regex_automata::dfa::Automaton;
+        self.0.next_state(state, byte)
+    }
+
+    fn is_sink(&self, state: Self::State) -> bool {
+        use regex_automata::dfa::Automaton;
+        self.0.is_dead_state(state)
+    }
+
+    fn accepting_distance(&self, state: Self::State) -> Option<EditDistance> {
+        use regex_automata::dfa::Automaton;
+        // regex-automata delays matches by 1 byte; apply the EOI transition.
+        let eoi_state = self.0.next_eoi_state(state);
+        if self.0.is_match_state(eoi_state) {
+            Some(0)
+        } else {
+            None
+        }
+    }
+}
+
 /// Radix trees must store values associated with keys in the tree. There are
 /// two simple ways to do this: store values within internal tree nodes or have
 /// dedicated leaf nodes. The former allows for keys to be prefixes of each
@@ -964,16 +1069,24 @@ impl<K: AsRef<[u8]>, V: Clone> ART<K, V> {
         }
     }
 
-    /// DFA-intersection implementation for fuzzy search
-    pub fn intersect<'a>(
+    /// DFA-intersection implementation for fuzzy/regex search.
+    ///
+    /// Walks the trie while running the given automaton on each path,
+    /// pruning branches whose DFA state is a sink. Yields `(value,
+    /// edit_distance, key_bytes)` for every key whose end-of-key state is
+    /// accepting.
+    ///
+    /// Works with any [`AutomatonDFA`] implementation (Levenshtein, regex, …).
+    pub fn intersect<'a, D: AutomatonDFA + 'a>(
         &'a self,
-        dfa: DFA,
+        dfa: D,
         skip_prefix: Option<&'a [u8]>,
     ) -> impl Iterator<Item = (&'a V, EditDistance, Vec<u8>)> + 'a {
         std::iter::from_coroutine(
             #[coroutine]
             move || {
-                if dfa.initial_state() == SINK_STATE {
+                let initial = dfa.initial_state();
+                if dfa.is_sink(initial) {
                     return;
                 }
                 let Some(mut root) = self.root else {
@@ -995,7 +1108,7 @@ impl<K: AsRef<[u8]>, V: Clone> ART<K, V> {
                     0
                 };
 
-                let mut stack = vec![(root, dfa.initial_state(), None::<u8>, false, prefix_offset)];
+                let mut stack = vec![(root, initial, None::<u8>, false, prefix_offset)];
                 let mut path = skip_prefix
                     .map(|prefix| prefix.to_vec())
                     .unwrap_or_default();
@@ -1020,7 +1133,7 @@ impl<K: AsRef<[u8]>, V: Clone> ART<K, V> {
                     } else {
                         for byte in prefix.iter() {
                             dfa_state = dfa.transition(dfa_state, *byte);
-                            if dfa_state == SINK_STATE {
+                            if dfa.is_sink(dfa_state) {
                                 continue 'outer;
                             }
                         }
@@ -1030,7 +1143,7 @@ impl<K: AsRef<[u8]>, V: Clone> ART<K, V> {
                         path.extend_from_slice(prefix);
 
                         if let Some(value) = art_node.get_value()
-                            && let Distance::Exact(dist) = dfa.distance(dfa_state)
+                            && let Some(dist) = dfa.accepting_distance(dfa_state)
                         {
                             yield (value, dist, path.clone())
                         }
@@ -1042,7 +1155,7 @@ impl<K: AsRef<[u8]>, V: Clone> ART<K, V> {
                         // Recurse on children for which a DFA transition exists
                         for (transition_byte, child_key) in art_node.iter_children() {
                             let new_state = dfa.transition(dfa_state, transition_byte);
-                            if new_state != SINK_STATE {
+                            if !dfa.is_sink(new_state) {
                                 stack.push((child_key, new_state, Some(transition_byte), false, 0));
                             }
                         }
@@ -1070,7 +1183,11 @@ mod tests {
     };
     use proptest_derive::Arbitrary;
 
-    use crate::memory_index::art::ART;
+    use crate::memory_index::art::{
+        LevenshteinDFA,
+        RegexDFA,
+        ART,
+    };
 
     #[test]
     fn test_art_insert() {
@@ -1189,8 +1306,8 @@ mod tests {
 
         // Prefix DFA: should only match ahhhhhhh
         {
-            let dfa = LevenshteinAutomatonBuilder::new(0, false);
-            let dfa = dfa.build_prefix_dfa("ah");
+            let builder = LevenshteinAutomatonBuilder::new(0, false);
+            let dfa = LevenshteinDFA(builder.build_prefix_dfa("ah"));
             let results = art.intersect(dfa, None).collect_vec();
             assert_eq!(results.len(), 1);
             assert_eq!(*results[0].0, 6);
@@ -1198,8 +1315,8 @@ mod tests {
 
         // Prefix + fuzzy DFA: should match ahhhh, abcd, abcdef
         {
-            let dfa = LevenshteinAutomatonBuilder::new(1, false);
-            let dfa = dfa.build_prefix_dfa("ah");
+            let builder = LevenshteinAutomatonBuilder::new(1, false);
+            let dfa = LevenshteinDFA(builder.build_prefix_dfa("ah"));
             let mut results = art.intersect(dfa, None).collect_vec();
             assert_eq!(results.len(), 3);
             results.sort_by(|a, b| a.0.cmp(b.0));
@@ -1215,8 +1332,8 @@ mod tests {
 
         // Fuzzy DFA: should match fox
         {
-            let dfa = LevenshteinAutomatonBuilder::new(2, false);
-            let dfa = dfa.build_dfa("f");
+            let builder = LevenshteinAutomatonBuilder::new(2, false);
+            let dfa = LevenshteinDFA(builder.build_dfa("f"));
             let results = art.intersect(dfa, None).collect_vec();
             assert_eq!(results.len(), 1);
             assert_eq!(*results[0].0, 3);
@@ -1340,8 +1457,8 @@ mod tests {
             art.insert("PREFIXtest".to_string(), 1);
             art.insert("PREFIXtesla".to_string(), 2);
 
-            let dfa = LevenshteinAutomatonBuilder::new(2, false);
-            let dfa = dfa.build_dfa("tesm");
+            let builder = LevenshteinAutomatonBuilder::new(2, false);
+            let dfa = LevenshteinDFA(builder.build_dfa("tesm"));
             let mut results = art.intersect(dfa, Some("PREFIX".as_bytes())).collect_vec();
             results.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -1357,8 +1474,8 @@ mod tests {
             art.insert("PREFIXzz".to_string(), 1);
             art.insert("PREFIXyy".to_string(), 2);
 
-            let dfa = LevenshteinAutomatonBuilder::new(1, false);
-            let dfa = dfa.build_dfa("zy");
+            let builder = LevenshteinAutomatonBuilder::new(1, false);
+            let dfa = LevenshteinDFA(builder.build_dfa("zy"));
             let mut results = art.intersect(dfa, Some("PREFIX".as_bytes())).collect_vec();
             results.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -1372,13 +1489,157 @@ mod tests {
             let mut art = ART::<String, u32>::new();
             art.insert("rigmarole".to_string(), 1);
 
-            let dfa = LevenshteinAutomatonBuilder::new(0, false);
-            let dfa = dfa.build_dfa("marole");
+            let builder = LevenshteinAutomatonBuilder::new(0, false);
+            let dfa = LevenshteinDFA(builder.build_dfa("marole"));
             let mut results = art.intersect(dfa, Some("rig".as_bytes())).collect_vec();
             results.sort_by(|a, b| a.0.cmp(b.0));
 
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].0, &1);
+        }
+    }
+
+    #[test]
+    fn test_art_regex_intersection() {
+        let mut art = ART::<String, u32>::new();
+        art.insert("abcd".to_string(), 1);
+        art.insert("abcdef".to_string(), 2);
+        art.insert("fox".to_string(), 3);
+        art.insert("convex".to_string(), 4);
+        art.insert("rakeeb was here".to_string(), 5);
+        art.insert("ahhhhhhhhhhhhh".to_string(), 6);
+
+        // Exact match via regex
+        {
+            let dfa = RegexDFA::new("fox").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 1);
+            assert_eq!(*results[0].0, 3);
+            assert_eq!(results[0].1, 0); // regex matches are always distance 0
+        }
+
+        // Prefix-style regex: match keys starting with "ab"
+        {
+            let dfa = RegexDFA::new("ab.*").unwrap();
+            let mut results = art.intersect(dfa, None).collect_vec();
+            results.sort_by(|a, b| a.0.cmp(b.0));
+            assert_eq!(results.len(), 2);
+            assert_eq!(*results[0].0, 1); // abcd
+            assert_eq!(*results[1].0, 2); // abcdef
+        }
+
+        // Character class regex: match keys starting with 'a' or 'f'
+        {
+            let dfa = RegexDFA::new("[af].*").unwrap();
+            let mut results = art.intersect(dfa, None).collect_vec();
+            results.sort_by(|a, b| a.0.cmp(b.0));
+            assert_eq!(results.len(), 4);
+            assert_eq!(*results[0].0, 1); // abcd
+            assert_eq!(*results[1].0, 2); // abcdef
+            assert_eq!(*results[2].0, 3); // fox
+            assert_eq!(*results[3].0, 6); // ahhhhhhhhhhhhh
+        }
+
+        // Regex that matches nothing
+        {
+            let dfa = RegexDFA::new("zzzzz").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 0);
+        }
+
+        // Regex with alternation
+        {
+            let dfa = RegexDFA::new("fox|convex").unwrap();
+            let mut results = art.intersect(dfa, None).collect_vec();
+            results.sort_by(|a, b| a.0.cmp(b.0));
+            assert_eq!(results.len(), 2);
+            assert_eq!(*results[0].0, 3); // fox
+            assert_eq!(*results[1].0, 4); // convex
+        }
+
+        // Regex with repetition: match "ah" followed by one or more "h"s
+        {
+            let dfa = RegexDFA::new("ahh+").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 1);
+            assert_eq!(*results[0].0, 6); // ahhhhhhhhhhhhh
+        }
+
+        // Wildcard: match everything
+        {
+            let dfa = RegexDFA::new(".*").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 6);
+        }
+    }
+
+    #[test]
+    fn test_art_regex_intersection_with_skip_prefix() {
+        let mut art = ART::<String, u32>::new();
+        art.insert("PREFIXtest".to_string(), 1);
+        art.insert("PREFIXtesla".to_string(), 2);
+        art.insert("PREFIXfoo".to_string(), 3);
+
+        // Regex on the suffix after skipping "PREFIX"
+        {
+            let dfa = RegexDFA::new("tes.*").unwrap();
+            let mut results = art.intersect(dfa, Some("PREFIX".as_bytes())).collect_vec();
+            results.sort_by(|a, b| a.0.cmp(b.0));
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].0, &1); // PREFIXtest
+            assert_eq!(results[1].0, &2); // PREFIXtesla
+        }
+
+        // Exact suffix regex after skipping prefix
+        {
+            let dfa = RegexDFA::new("foo").unwrap();
+            let results = art.intersect(dfa, Some("PREFIX".as_bytes())).collect_vec();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].0, &3); // PREFIXfoo
+        }
+    }
+
+    #[test]
+    fn test_art_regex_empty_trie() {
+        let art = ART::<String, u32>::new();
+        let dfa = RegexDFA::new(".*").unwrap();
+        let results = art.intersect(dfa, None).collect_vec();
+        assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn test_art_regex_mutation_then_query() {
+        // Verify that regex queries work correctly after mutations to the ART.
+        let mut art = ART::<String, u32>::new();
+        art.insert("hello".to_string(), 1);
+        art.insert("help".to_string(), 2);
+        art.insert("world".to_string(), 3);
+
+        // Query before mutation
+        {
+            let dfa = RegexDFA::new("hel.*").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 2);
+        }
+
+        // Remove one key, query again
+        art.remove("hello");
+        {
+            let dfa = RegexDFA::new("hel.*").unwrap();
+            let results = art.intersect(dfa, None).collect_vec();
+            assert_eq!(results.len(), 1);
+            assert_eq!(*results[0].0, 2); // only "help" left
+        }
+
+        // Insert a new key, query with a different regex
+        art.insert("helper".to_string(), 4);
+        {
+            let dfa = RegexDFA::new("help.*").unwrap();
+            let mut results = art.intersect(dfa, None).collect_vec();
+            results.sort_by(|a, b| a.0.cmp(b.0));
+            assert_eq!(results.len(), 2);
+            assert_eq!(*results[0].0, 2); // help
+            assert_eq!(*results[1].0, 4); // helper
         }
     }
 }

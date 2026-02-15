@@ -52,6 +52,7 @@ proptest-derive = { workspace = true, optional = true }
 qdrant_segment = { workspace = true }
 rand = { workspace = true }
 ref-cast = { workspace = true }
+regex-automata = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 storage = { workspace = true }
